@@ -1,5 +1,7 @@
 import os
-from typing import Any, List, Optional, Union
+import time
+from typing import Any, List, Optional, Tuple, Union
+from pydantic import BaseModel
 from src.schemas import DetectedEntity, FrameVisionOutput, TelemetryPacket
 
 try:
@@ -11,9 +13,13 @@ except ImportError:
 
 PREFERRED_MODELS = [
     "gemini-3.8-flash",
-    "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
+    "gemini-4-hydrogen",
 ]
+
+
+class _BatchFrameVisionOutput(BaseModel):
+    frames: List[FrameVisionOutput]
 
 
 def _resolve_api_key(explicit_key: Optional[str]) -> Optional[str]:
@@ -58,33 +64,104 @@ class MultimodalPerception:
         self.use_llm = self.client is not None
 
     @staticmethod
-    def _prepare_image(image: Any) -> Any:
-        """Converts image to RGB and caps max dimension at 1024px for fast VLM inference."""
+    def _prepare_image(image: Any, max_dim: int = 768) -> Any:
+        """Converts image to RGB and caps max dimension for fast, low-token VLM inference."""
         if image is None:
             return None
         img = image.convert("RGB") if getattr(image, "mode", None) != "RGB" else image.copy()
-        img.thumbnail((1024, 1024))
+        img.thumbnail((max_dim, max_dim))
         return img
 
-    def _candidate_models(self) -> List[str]:
-        candidates = [self.active_model] + [m for m in PREFERRED_MODELS if m != self.active_model]
-        return candidates
+    @staticmethod
+    def _clean_json_text(raw_text: str) -> str:
+        text = (raw_text or "").strip()
+        if text.startswith("```"):
+            text = text.strip("`")
+            if text.startswith("json"):
+                text = text[4:].strip()
+        return text
 
-    def _discover_flash_model(self) -> Optional[str]:
-        """Queries Google AI Studio for an active Flash model if preferred names return 404."""
-        if self.client is None:
+    def _candidate_models(self) -> List[str]:
+        return [self.active_model] + [m for m in PREFERRED_MODELS if m != self.active_model]
+
+    def _call_with_failover(self, contents: Any) -> Optional[str]:
+        """Calls Gemini with automatic per-model quota (429) and 404 failover."""
+        if not (self.use_llm and self.client is not None and types is not None):
             return None
-        try:
-            for m in self.client.models.list():
-                name = getattr(m, "name", "") or ""
-                short_name = name.replace("models/", "")
-                methods = getattr(m, "supported_generation_methods", []) or []
-                if "flash" in short_name.lower() and "live" not in short_name.lower():
-                    if not methods or "generateContent" in methods:
-                        return short_name
-        except Exception:
-            pass
+
+        last_err = None
+        for candidate in self._candidate_models():
+            try:
+                response = self.client.models.generate_content(
+                    model=candidate,
+                    contents=contents,
+                    config=types.GenerateContentConfig(
+                        response_mime_type="application/json",
+                        temperature=0.1,
+                    ),
+                )
+                self.active_model = candidate
+                self.last_error = None
+                return self._clean_json_text(response.text or "")
+            except Exception as exc:
+                err_str = str(exc)
+                last_err = f"Gemini VLM ({candidate}) failed: {err_str}"
+                # On 429 rate limit or 404 model name, try next model's separate quota bucket
+                if any(code in err_str for code in ("429", "RESOURCE_EXHAUSTED", "404", "NOT_FOUND")):
+                    time.sleep(0.5)
+                    continue
+                break
+
+        self.last_error = last_err
         return None
+
+    def analyze_batch(
+        self,
+        frame_pairs: List[Tuple[TelemetryPacket, Any]],
+    ) -> List[FrameVisionOutput]:
+        """Analyzes multiple video keyframes in ONE single VLM request to avoid RPM rate limits."""
+        if not frame_pairs:
+            return []
+
+        if self.use_llm and self.client is not None and types is not None:
+            contents: List[Any] = [
+                "You are an autonomous drone security vision analyst. Analyze the following chronological "
+                "sequence of drone patrol keyframes and their telemetry timestamps.\n"
+                "Extract every visible person, vehicle, or security anomaly (loitering, pacing, fence climbing, "
+                "or holding tools/weapons like a crowbar). Keep the EXACT same canonical_key (e.g. "
+                "'person:dark_hoodie', 'truck:blue_ford_f150') for the same subject across frames.\n"
+                f"Return ONLY valid JSON with a top-level 'frames' array containing exactly {len(frame_pairs)} objects "
+                "in chronological order:\n"
+                '{"frames": [{"scene_description": "concise 1-sentence summary", '
+                '"entities": [{"label": "person|truck|car|van", "attributes": "description", '
+                '"canonical_key": "type:id", "activity": "action", "confidence": 0.95}], '
+                '"risk_cues": ["optional risk cues"]}]}'
+            ]
+
+            for idx, (telem, pil_img) in enumerate(frame_pairs, start=1):
+                contents.append(
+                    f"\n--- Keyframe {idx} | Time={telem.timestamp} | Zone={telem.zone} | Alt={telem.altitude_m}m ---"
+                )
+                prepared = self._prepare_image(pil_img, max_dim=768)
+                if prepared is not None:
+                    contents.append(prepared)
+
+            raw_json = self._call_with_failover(contents)
+            if raw_json:
+                try:
+                    batch_out = _BatchFrameVisionOutput.model_validate_json(raw_json)
+                    results = list(batch_out.frames)
+                    while len(results) < len(frame_pairs):
+                        telem, img = frame_pairs[len(results)]
+                        results.append(self._fallback_analyze(telem, image=img))
+                    return results[: len(frame_pairs)]
+                except Exception as exc:
+                    self.last_error = f"Batch JSON parse failed: {exc}"
+
+        return [
+            self._fallback_analyze(telem, f"Video keyframe {i} captured at {telem.zone}", image=img)
+            for i, (telem, img) in enumerate(frame_pairs, start=1)
+        ]
 
     def analyze(
         self,
@@ -92,81 +169,32 @@ class MultimodalPerception:
         frame_input: Optional[Union[str, bytes]] = None,
         image: Optional[Any] = None,
     ) -> FrameVisionOutput:
-        """Extracts structured entities, scene summary, and risk cues from a frame + telemetry."""
+        """Extracts structured entities, scene summary, and risk cues from a single frame + telemetry."""
         self.last_error = None
         if self.use_llm and self.client is not None and types is not None:
             prompt = (
                 f"You are an autonomous drone security vision analyst.\n"
                 f"Telemetry Context: Time={telemetry.timestamp}, Zone={telemetry.zone}, "
                 f"Altitude={telemetry.altitude_m}m, Status={telemetry.drone_status}.\n"
-                f"Inspect the image carefully and extract every visible person, vehicle, or security anomaly "
-                f"(loitering, pacing, fence climbing, or holding tools/weapons like a crowbar).\n"
-                f"Return ONLY valid JSON matching this exact schema:\n"
-                f'{{"scene_description": "concise 1-sentence visual summary", '
-                f'"entities": [{{"label": "person|truck|car|van", "attributes": "e.g. person in dark hoodie or blue Ford F150", '
-                f'"canonical_key": "e.g. person:dark_hoodie or truck:blue_ford_f150", '
-                f'"activity": "e.g. walking, loitering, parked", "confidence": 0.95}}], '
-                f'"risk_cues": ["optional risk cue strings"]}}\n'
-                f"Keep the exact same canonical_key for the same subject across consecutive frames."
+                f"Inspect the image/note and extract every visible person, vehicle, or security anomaly.\n"
+                f"Return ONLY valid JSON matching:\n"
+                f'{{"scene_description": "concise 1-sentence summary", '
+                f'"entities": [{{"label": "person|truck|car|van", "attributes": "description", '
+                f'"canonical_key": "type:id", "activity": "action", "confidence": 0.95}}], '
+                f'"risk_cues": ["optional risk cues"]}}'
             )
             if frame_input and isinstance(frame_input, str) and not frame_input.startswith("Video keyframe"):
                 prompt += f"\nOperator Note: {frame_input}"
 
-            prepared_img = self._prepare_image(image)
+            prepared_img = self._prepare_image(image, max_dim=1024)
             contents: Any = [prepared_img, prompt] if prepared_img is not None else prompt
 
-            models_to_try = self._candidate_models()
-            saw_404 = False
-
-            for candidate in models_to_try:
+            raw_json = self._call_with_failover(contents)
+            if raw_json:
                 try:
-                    response = self.client.models.generate_content(
-                        model=candidate,
-                        contents=contents,
-                        config=types.GenerateContentConfig(
-                            response_mime_type="application/json",
-                            temperature=0.1,
-                        ),
-                    )
-                    raw_text = (response.text or "").strip()
-                    if raw_text.startswith("```"):
-                        raw_text = raw_text.strip("`")
-                        if raw_text.startswith("json"):
-                            raw_text = raw_text[4:].strip()
-                    parsed = FrameVisionOutput.model_validate_json(raw_text)
-                    self.active_model = candidate
-                    return parsed
+                    return FrameVisionOutput.model_validate_json(raw_json)
                 except Exception as exc:
-                    err_str = str(exc)
-                    self.last_error = f"Gemini VLM ({candidate}) failed: {err_str}"
-                    if "404" in err_str or "NOT_FOUND" in err_str:
-                        saw_404 = True
-                        continue
-                    break
-
-            if saw_404:
-                discovered = self._discover_flash_model()
-                if discovered and discovered not in models_to_try:
-                    try:
-                        response = self.client.models.generate_content(
-                            model=discovered,
-                            contents=contents,
-                            config=types.GenerateContentConfig(
-                                response_mime_type="application/json",
-                                temperature=0.1,
-                            ),
-                        )
-                        raw_text = (response.text or "").strip()
-                        if raw_text.startswith("```"):
-                            raw_text = raw_text.strip("`")
-                            if raw_text.startswith("json"):
-                                raw_text = raw_text[4:].strip()
-                        parsed = FrameVisionOutput.model_validate_json(raw_text)
-                        self.active_model = discovered
-                        self.last_error = None
-                        return parsed
-                    except Exception as exc:
-                        self.last_error = f"Gemini VLM ({discovered}) failed: {exc}"
+                    self.last_error = f"Single-frame JSON parse failed: {exc}"
 
         return self._fallback_analyze(telemetry, frame_input, image=image)
 
