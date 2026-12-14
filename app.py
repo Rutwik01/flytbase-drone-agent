@@ -46,6 +46,17 @@ if st.session_state.loaded_scenario is None:
 
 pipeline: DroneSecurityPipeline = st.session_state.pipeline
 
+# Sidebar badge (around line 49):
+mode_badge = (
+    f"🟢 {pipeline.perception.active_model} Active"
+    if pipeline.perception.use_llm
+    else "🟡 Deterministic Edge Fallback"
+)
+
+# Right below st.info(f"**Executive Patrol Summary:** ..."):
+if getattr(pipeline.perception, "last_error", None):
+    st.error(f"⚠️ {pipeline.perception.last_error}")
+
 # --- SIDEBAR CONTROLS ---
 with st.sidebar:
     st.title("🚁 Drone Control & Simulation")
