@@ -16,9 +16,14 @@ st.set_page_config(
     layout="wide",
 )
 
-# Initialize session state
-if "pipeline" not in st.session_state:
+# Initialize or auto-upgrade stale session state after code deployments
+if (
+    "pipeline" not in st.session_state
+    or not hasattr(st.session_state.pipeline.perception, "active_model")
+):
     st.session_state.pipeline = DroneSecurityPipeline(use_llm=True)
+    st.session_state.loaded_scenario = None
+
 if "step_results" not in st.session_state:
     st.session_state.step_results = []
 if "chat_history" not in st.session_state:
@@ -46,28 +51,18 @@ if st.session_state.loaded_scenario is None:
 
 pipeline: DroneSecurityPipeline = st.session_state.pipeline
 
-# Sidebar badge (around line 49):
-mode_badge = (
-    f"🟢 {pipeline.perception.active_model} Active"
-    if pipeline.perception.use_llm
-    else "🟡 Deterministic Edge Fallback"
-)
-
-# Right below st.info(f"**Executive Patrol Summary:** ..."):
-if getattr(pipeline.perception, "last_error", None):
-    st.error(f"⚠️ {pipeline.perception.last_error}")
-
 # --- SIDEBAR CONTROLS ---
 with st.sidebar:
     st.title("🚁 Drone Control & Simulation")
+    active_model = getattr(pipeline.perception, "active_model", "gemini-3.8-flash")
     mode_badge = (
-        "🟢 Gemini 2.5 Flash Active"
+        f"🟢 {active_model} Active"
         if pipeline.perception.use_llm
         else "🟡 Deterministic Edge Fallback"
     )
     st.caption(f"Inference Engine: **{mode_badge}**")
 
-    with st.expander("🔑 Gemini API Key (Optional Live VLM)"):
+    with st.expander("🔑 Gemini API Key (Live VLM)", expanded=not pipeline.perception.use_llm):
         api_input = st.text_input("Paste Gemini API Key", type="password")
         if st.button("Activate Live VLM", use_container_width=True) and api_input:
             pipeline.set_api_key(api_input)
@@ -114,7 +109,7 @@ with st.sidebar:
         st.subheader("3. Upload Drone Video (.mp4)")
         uploaded_vid = st.file_uploader("Sample Keyframes from MP4", type=["mp4", "mov", "avi"])
         vid_zone = st.selectbox("Video Patrol Zone", ["Main Gate", "Garage", "Perimeter", "Dock"])
-        vid_start_time = st.text_input("Patrol Start Time (HH:MM)", value="23:30")
+        vid_start_time = st.text_input("Patrol Start Time (HH:MM)", value="00:01")
         if uploaded_vid and st.button("🎞️ Analyze Video Keyframes", use_container_width=True):
             with tempfile.NamedTemporaryFile(delete=False, suffix=".mp4") as tmp:
                 tmp.write(uploaded_vid.read())
@@ -129,30 +124,31 @@ with st.sidebar:
             st.session_state.chat_history = []
             base_h, base_m = map(int, vid_start_time.split(":"))
 
-            for seq_idx, f_idx in enumerate(sample_indices, start=1):
-                cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
-                ok, frame_bgr = cap.read()
-                if not ok:
-                    continue
-                pil_frame = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
-                cur_m = (base_m + seq_idx - 1) % 60
-                cur_h = (base_h + (base_m + seq_idx - 1) // 60) % 24
-                ts = f"{cur_h:02d}:{cur_m:02d}"
-                telem = TelemetryPacket(
-                    frame_id=seq_idx,
-                    timestamp=ts,
-                    zone=vid_zone,
-                    latitude=18.5915,
-                    longitude=73.7390,
-                    altitude_m=15.0,
-                    drone_status="PATROLLING",
-                )
-                res = pipeline.process_step(
-                    telemetry=telem,
-                    raw_frame_text=f"Video keyframe {seq_idx} captured at {vid_zone}",
-                    image=pil_frame,
-                )
-                st.session_state.step_results.append(res)
+            with st.spinner("Analyzing sampled video keyframes with Gemini VLM..."):
+                for seq_idx, f_idx in enumerate(sample_indices, start=1):
+                    cap.set(cv2.CAP_PROP_POS_FRAMES, f_idx)
+                    ok, frame_bgr = cap.read()
+                    if not ok:
+                        continue
+                    pil_frame = Image.fromarray(cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB))
+                    cur_m = (base_m + seq_idx - 1) % 60
+                    cur_h = (base_h + (base_m + seq_idx - 1) // 60) % 24
+                    ts = f"{cur_h:02d}:{cur_m:02d}"
+                    telem = TelemetryPacket(
+                        frame_id=seq_idx,
+                        timestamp=ts,
+                        zone=vid_zone,
+                        latitude=18.5915,
+                        longitude=73.7390,
+                        altitude_m=15.0,
+                        drone_status="PATROLLING",
+                    )
+                    res = pipeline.process_step(
+                        telemetry=telem,
+                        raw_frame_text=f"Video keyframe {seq_idx} captured at {vid_zone}",
+                        image=pil_frame,
+                    )
+                    st.session_state.step_results.append(res)
             cap.release()
             st.rerun()
 
@@ -170,8 +166,12 @@ col3.metric("Total Alerts Raised", len(pipeline.alerter.alerts))
 critical_count = sum(1 for a in pipeline.alerter.alerts if a.severity == AlertSeverity.CRITICAL)
 col4.metric("Critical Threats", critical_count)
 
-# Brownie Point: One-Sentence AI Summary
+# One-Sentence AI Summary
 st.info(f"**Executive Patrol Summary:** {pipeline.generate_one_sentence_summary()}")
+
+# Surface any live VLM API error immediately if fallback triggered
+if getattr(pipeline.perception, "last_error", None):
+    st.error(f"⚠️ {pipeline.perception.last_error}")
 
 # --- TABS FOR CLEAN NAVIGATION ---
 tab_alerts, tab_index, tab_memory, tab_chat = st.tabs(
